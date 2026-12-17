@@ -212,13 +212,17 @@ def refresh_geodata(output_dir: Path) -> dict[str, dict[str, int]]:
 
 def validate_credentials(credentials: dict[str, object]) -> dict[str, object]:
     if not isinstance(credentials, dict):
-        raise InstallerError("SOCKS credentials must be a JSON object.")
+        raise InstallerError("Proxy credentials must be a JSON object.")
+    proxy_type = credentials.get("type", "socks5")
+    if not isinstance(proxy_type, str) or proxy_type.casefold() not in {"socks5", "http"}:
+        raise InstallerError("Proxy type must be 'socks5' or 'http'.")
+    proxy_type = proxy_type.casefold()
     host = credentials.get("host")
     port = credentials.get("port")
     username = credentials.get("username")
     password = credentials.get("password")
     if not isinstance(host, str) or not host or len(host) > 253:
-        raise InstallerError("SOCKS host must be a non-empty hostname or IP address.")
+        raise InstallerError("Proxy host must be a non-empty hostname or IP address.")
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -226,29 +230,35 @@ def validate_credentials(credentials: dict[str, object]) -> dict[str, object]:
             r"(?i)(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*",
             host,
         ):
-            raise InstallerError("SOCKS host must be a valid hostname or IP address.")
+            raise InstallerError("Proxy host must be a valid hostname or IP address.")
     if isinstance(port, str) and port.isdecimal():
         port = int(port)
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
-        raise InstallerError("SOCKS port must be an integer from 1 to 65535.")
+        raise InstallerError("Proxy port must be an integer from 1 to 65535.")
     if not isinstance(username, str) or not username or len(username.encode("utf-8")) > 255:
-        raise InstallerError("SOCKS username must be 1 to 255 UTF-8 bytes.")
+        raise InstallerError("Proxy username must be 1 to 255 UTF-8 bytes.")
     if not isinstance(password, str) or not password or len(password.encode("utf-8")) > 255:
-        raise InstallerError("SOCKS password must be 1 to 255 UTF-8 bytes.")
+        raise InstallerError("Proxy password must be 1 to 255 UTF-8 bytes.")
     if any(ord(char) < 32 or ord(char) == 127 for char in username + password):
-        raise InstallerError("SOCKS username and password cannot contain control characters.")
-    return {"host": host, "port": port, "username": username, "password": password}
+        raise InstallerError("Proxy username and password cannot contain control characters.")
+    return {
+        "type": proxy_type,
+        "host": host,
+        "port": port,
+        "username": username,
+        "password": password,
+    }
 
 
 def _read_credentials(path: Path) -> dict[str, object]:
     if path.is_symlink():
-        raise InstallerError("SOCKS credentials file cannot be a symbolic link.")
+        raise InstallerError("Proxy credentials file cannot be a symbolic link.")
     if os.name == "posix" and stat.S_IMODE(path.stat().st_mode) & 0o077:
-        raise InstallerError("SOCKS credentials file must be accessible only to root (mode 600).")
+        raise InstallerError("Proxy credentials file must be accessible only to root (mode 600).")
     try:
         return validate_credentials(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, json.JSONDecodeError) as exc:
-        raise InstallerError("Cannot read SOCKS credentials file.") from exc
+        raise InstallerError("Cannot read proxy credentials file.") from exc
 
 
 def _load_template(database: Path) -> tuple[sqlite3.Connection, dict[str, object]]:
@@ -346,16 +356,31 @@ def prepare_template(template: dict[str, object], credentials: dict[str, object]
         direct = {"protocol": "freedom", "settings": {}, "tag": "direct"}
     elif direct.get("protocol") != "freedom":
         raise InstallerError("The existing 'direct' outbound is not a freedom outbound.")
-    ads_proxy = {
-        "protocol": "socks",
-        "settings": {
-            "address": credentials["host"],
-            "port": credentials["port"],
-            "user": credentials["username"],
-            "pass": credentials["password"],
-        },
-        "tag": "ads-proxy",
-    }
+    if credentials["type"] == "http":
+        ads_proxy = {
+            "protocol": "http",
+            "settings": {
+                "servers": [
+                    {
+                        "address": credentials["host"],
+                        "port": credentials["port"],
+                        "users": [{"user": credentials["username"], "pass": credentials["password"]}],
+                    }
+                ]
+            },
+            "tag": "ads-proxy",
+        }
+    else:
+        ads_proxy = {
+            "protocol": "socks",
+            "settings": {
+                "address": credentials["host"],
+                "port": credentials["port"],
+                "user": credentials["username"],
+                "pass": credentials["password"],
+            },
+            "tag": "ads-proxy",
+        }
     blocked = {"protocol": "blackhole", "settings": {}, "tag": "blocked"}
     preserved = [
         outbound
@@ -502,19 +527,106 @@ def preflight(os_id: str, euid: int, paths: list[Path], service_present: bool) -
         raise InstallerError(f"Existing 3x-ui installation detected at {locations}; refusing to overwrite it.")
 
 
-def write_credentials(path: Path, host: str, port: str, username: str, password: str) -> None:
+def validate_existing_database(database: Path) -> None:
+    """Reject existing installations whose database layout cannot be safely updated."""
+    if not database.is_file() or database.is_symlink():
+        raise InstallerError("Existing Sanaei installation has no regular x-ui database.")
+    try:
+        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+        try:
+            tables = {
+                row[0]
+                for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if not {"settings", "inbounds"}.issubset(tables):
+                raise InstallerError(
+                    "Existing 3x-ui database schema is unsupported (settings/inbounds tables required)."
+                )
+            settings_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(settings)")
+            }
+            inbound_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(inbounds)")
+            }
+            if not {"key", "value"}.issubset(settings_columns) or not {
+                "id",
+                "sniffing",
+            }.issubset(inbound_columns):
+                raise InstallerError(
+                    "Existing 3x-ui database schema is unsupported (expected settings and inbound columns)."
+                )
+            row = connection.execute(
+                "SELECT value FROM settings WHERE key = ?", ("xrayTemplateConfig",)
+            ).fetchone()
+            if row is None:
+                raise InstallerError(
+                    "Existing installation has no xrayTemplateConfig; refusing unsupported layout."
+                )
+            try:
+                template = json.loads(row[0])
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise InstallerError(
+                    "Existing installation has invalid xrayTemplateConfig JSON."
+                ) from exc
+            if not isinstance(template, dict):
+                raise InstallerError(
+                    "Existing installation has an unsupported xrayTemplateConfig value."
+                )
+        finally:
+            connection.close()
+    except sqlite3.Error as exc:
+        raise InstallerError(f"Cannot read existing 3x-ui database safely: {exc}") from exc
+
+
+def validate_existing_installation(
+    panel_dir: Path, database: Path, service_unit: Path, xray_name: str
+) -> None:
+    """Validate the stable Sanaei filesystem, service, and database layout."""
+    if panel_dir.is_symlink() or not panel_dir.is_dir():
+        raise InstallerError("Existing Sanaei panel directory is missing or is a symbolic link.")
+    required = (
+        panel_dir / "x-ui",
+        panel_dir / "x-ui.sh",
+        panel_dir / "bin" / xray_name,
+        panel_dir / "bin" / "geoip.dat",
+        panel_dir / "bin" / "geosite.dat",
+    )
+    for path in required:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+            raise InstallerError(
+                f"Existing Sanaei installation is missing a supported regular file: {path.name}."
+            )
+    for path in required[:3]:
+        if not os.access(path, os.X_OK):
+            raise InstallerError(f"Existing Sanaei executable is not executable: {path.name}.")
+    if not service_unit.is_file():
+        raise InstallerError("Existing x-ui systemd service unit is unavailable.")
+    try:
+        service_text = service_unit.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InstallerError("Cannot read the existing x-ui systemd service unit.") from exc
+    expected_binary = re.escape(str(panel_dir / "x-ui"))
+    if not re.search(rf"(?m)^ExecStart=(?:.*\s)?{expected_binary}(?:\s|$)", service_text):
+        raise InstallerError("Existing x-ui service does not execute the expected Sanaei panel binary.")
+    validate_existing_database(database)
+
+
+def write_credentials(
+    path: Path, host: str, port: str, username: str, password: str, proxy_type: str = "socks5"
+) -> None:
     credentials = validate_credentials(
-        {"host": host, "port": port, "username": username, "password": password}
+        {"type": proxy_type, "host": host, "port": port, "username": username, "password": password}
     )
     _atomic_write(path, (json.dumps(credentials, ensure_ascii=False) + "\n").encode(), 0o600)
 
 
 def prompt_credentials(path: Path) -> None:
-    host = input("SOCKS5 host (domain or IP): ").strip()
-    port = input("SOCKS5 port: ").strip()
-    username = input("SOCKS5 username: ")
-    password = getpass.getpass("SOCKS5 password (hidden): ")
-    write_credentials(path, host, port, username, password)
+    proxy_type = input("Proxy type (socks5/http): ").strip().casefold()
+    host = input("Proxy host (domain or IP): ").strip()
+    port = input("Proxy port: ").strip()
+    username = input("Proxy username: ")
+    password = getpass.getpass("Proxy password (hidden): ")
+    write_credentials(path, host, port, username, password, proxy_type)
 
 
 def generate_panel_credentials(path: Path) -> None:
@@ -562,6 +674,12 @@ def command_parser() -> argparse.ArgumentParser:
     backup.add_argument("--backup-dir", required=True, type=Path)
     backup.add_argument("--template-output", required=True, type=Path)
 
+    existing = sub.add_parser("validate-existing")
+    existing.add_argument("--root", required=True, type=Path)
+    existing.add_argument("--db", required=True, type=Path)
+    existing.add_argument("--service-unit", required=True, type=Path)
+    existing.add_argument("--xray-name", required=True)
+
     apply = sub.add_parser("apply-template")
     apply.add_argument("--db", required=True, type=Path)
     apply.add_argument("--candidate", required=True, type=Path)
@@ -591,6 +709,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "backup-db":
             path = backup_database(args.db, args.backup_dir, args.template_output)
             print(f"Database backup: {path}")
+        elif args.command == "validate-existing":
+            validate_existing_installation(args.root, args.db, args.service_unit, args.xray_name)
+            print("Existing Sanaei installation structure is supported.")
         elif args.command == "apply-template":
             sniffed = apply_template(args.db, args.candidate)
             print(f"Applied template; enabled sniffing on {sniffed} existing inbound(s).")

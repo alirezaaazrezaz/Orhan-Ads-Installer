@@ -38,13 +38,13 @@ cleanup() {
                     rm -f -- /etc/x-ui/egress-credentials.json
                 fi
                 systemctl start "${SERVICE}" >/dev/null 2>&1 || true
-                printf 'The previous SOCKS settings were restored; inspect systemctl status x-ui.\n' >&2
+                printf 'The previous proxy settings were restored; inspect systemctl status x-ui.\n' >&2
             else
                 printf 'Could not stop x-ui safely; the database was not replaced. Inspect it before manual recovery.\n' >&2
             fi
         else
             systemctl start "${SERVICE}" >/dev/null 2>&1 || true
-            printf 'SOCKS changes were not applied; inspect systemctl status x-ui.\n' >&2
+            printf 'Proxy changes were not applied; inspect systemctl status x-ui.\n' >&2
         fi
     fi
     [[ -z "${TMP_DIR}" || ! -d "${TMP_DIR}" ]] || rm -rf -- "${TMP_DIR}"
@@ -54,8 +54,8 @@ trap cleanup EXIT
 [[ "${EUID}" -eq 0 ]] || die "Run this utility as root (sudo)."
 [[ -x "${HELPER}" && -s "${DB}" && -x "${XRAY}" ]] || die "This is not a complete Sanaei 3x-ui installation."
 [[ -s "${ASSET_DIR}/ads_geosite.dat" && -s "${ASSET_DIR}/telegram_geoip.dat" ]] || die "Required verified geodata files are missing."
-systemctl is-active --quiet "${SERVICE}" || die "x-ui must be active before updating SOCKS settings."
-TMP_DIR="$(mktemp -d /etc/x-ui/.socks-update.XXXXXX)"
+systemctl is-active --quiet "${SERVICE}" || die "x-ui must be active before updating proxy settings."
+TMP_DIR="$(mktemp -d /etc/x-ui/.proxy-update.XXXXXX)"
 python3 "${HELPER}" prompt-credentials --output "${TMP_DIR}/egress-credentials.json"
 
 if [[ -f /etc/x-ui/egress-credentials.json ]]; then
@@ -80,11 +80,11 @@ fi
 python3 "${HELPER}" apply-template --db "${DB}" --candidate "${TMP_DIR}/xray-candidate.json"
 APPLIED=1
 install -o root -g root -m 0600 "${TMP_DIR}/egress-credentials.json" /etc/x-ui/egress-credentials.json
-systemctl start "${SERVICE}" || die "x-ui failed to start with the new SOCKS settings."
-systemctl is-active --quiet "${SERVICE}" || die "x-ui is not active after the SOCKS update."
+systemctl start "${SERVICE}" || die "x-ui failed to start with the new proxy settings."
+systemctl is-active --quiet "${SERVICE}" || die "x-ui is not active after the proxy update."
 [[ -s /usr/local/x-ui/bin/config.json ]] || die "3x-ui did not generate its runtime Xray configuration."
 if ! XRAY_LOCATION_ASSET="${ASSET_DIR}" "${XRAY}" run -test -c /usr/local/x-ui/bin/config.json; then
     die "Xray rejected the generated runtime configuration."
 fi
 SUCCESS=1
-printf 'SOCKS settings updated. The database and template backup is in %s.\n' "${backup_dir}"
+printf 'Proxy settings updated. The database and template backup is in %s.\n' "${backup_dir}"

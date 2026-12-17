@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -120,6 +121,7 @@ class InputAndNoClobberTests(unittest.TestCase):
             {"host": "proxy.example", "port": 65536, "username": "u", "password": "p"},
             {"host": "proxy.example", "port": 1080, "username": "", "password": "p"},
             {"host": "proxy.example", "port": 1080, "username": "u", "password": ""},
+            {"type": "https", "host": "proxy.example", "port": 1080, "username": "u", "password": "p"},
         ):
             with self.subTest(invalid=invalid), self.assertRaises(installer.InstallerError):
                 installer.validate_credentials(invalid)
@@ -136,6 +138,17 @@ class InputAndNoClobberTests(unittest.TestCase):
             with self.assertRaises(installer.InstallerError):
                 installer.write_credentials(rejected, "bad host", "1080", "name", "secret")
             self.assertFalse(rejected.exists())
+
+    def test_proxy_prompt_asks_type_first_and_hides_password(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "credentials.json"
+            with mock.patch("builtins.input", side_effect=["http", "proxy.example.net", "8080", "alice"]) as prompt:
+                with mock.patch.object(installer.getpass, "getpass", return_value="secret") as hidden:
+                    installer.prompt_credentials(path)
+
+            self.assertEqual(prompt.call_args_list[0].args[0], "Proxy type (socks5/http): ")
+            hidden.assert_called_once_with("Proxy password (hidden): ")
+            self.assertEqual(installer._read_credentials(path)["type"], "http")
 
     def test_preflight_refuses_existing_install_without_touching_it(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -154,6 +167,71 @@ class InputAndNoClobberTests(unittest.TestCase):
             installer.preflight("ubuntu", 1000, [], False)
         with self.assertRaisesRegex(installer.InstallerError, "Only Ubuntu"):
             installer.preflight("debian", 0, [], False)
+
+    def test_existing_database_requires_supported_schema_without_modifying_it(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db = Path(temp_dir) / "x-ui.db"
+            connection = sqlite3.connect(db)
+            connection.executescript(
+                """
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE inbounds (id INTEGER PRIMARY KEY, sniffing TEXT);
+                """
+            )
+            connection.execute(
+                "INSERT INTO settings VALUES (?, ?)",
+                ("xrayTemplateConfig", json.dumps(template_fixture())),
+            )
+            connection.commit()
+            connection.close()
+            before = db.read_bytes()
+
+            installer.validate_existing_database(db)
+
+            self.assertEqual(db.read_bytes(), before)
+
+            incompatible = Path(temp_dir) / "unsupported.db"
+            connection = sqlite3.connect(incompatible)
+            connection.execute("CREATE TABLE unrelated (id INTEGER)")
+            connection.commit()
+            connection.close()
+            with self.assertRaisesRegex(installer.InstallerError, "schema is unsupported"):
+                installer.validate_existing_database(incompatible)
+
+    def test_existing_sanaei_installation_requires_matching_service_and_files(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / "x-ui"
+            binary_dir = root / "bin"
+            binary_dir.mkdir(parents=True)
+            for name in ("x-ui", "x-ui.sh", "xray-linux-amd64"):
+                executable = root / name if name != "xray-linux-amd64" else binary_dir / name
+                executable.write_bytes(b"test executable")
+                executable.chmod(0o755)
+            for name in ("geoip.dat", "geosite.dat"):
+                (binary_dir / name).write_bytes(b"test data")
+
+            db = Path(temp_dir) / "x-ui.db"
+            connection = sqlite3.connect(db)
+            connection.executescript(
+                """
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE inbounds (id INTEGER PRIMARY KEY, sniffing TEXT);
+                """
+            )
+            connection.execute(
+                "INSERT INTO settings VALUES (?, ?)",
+                ("xrayTemplateConfig", json.dumps(template_fixture())),
+            )
+            connection.commit()
+            connection.close()
+
+            service = Path(temp_dir) / "x-ui.service"
+            service.write_text(f"[Service]\nExecStart={root / 'x-ui'}\n", encoding="utf-8")
+            installer.validate_existing_installation(root, db, service, "xray-linux-amd64")
+
+            service.write_text("[Service]\nExecStart=/usr/bin/other-panel\n", encoding="utf-8")
+            with self.assertRaisesRegex(installer.InstallerError, "does not execute"):
+                installer.validate_existing_installation(root, db, service, "xray-linux-amd64")
 
 
 class TemplateAndDatabaseTests(unittest.TestCase):
@@ -190,6 +268,57 @@ class TemplateAndDatabaseTests(unittest.TestCase):
         self.assertEqual(
             result["routing"]["rules"][-1],
             {"domain": ["domain:example.org"], "outboundTag": "direct", "type": "field"},
+        )
+
+    def test_reapplying_policy_is_idempotent_and_preserves_unmanaged_routes(self):
+        credentials = {
+            "type": "http",
+            "host": "proxy.example.net",
+            "port": 8080,
+            "username": "u",
+            "password": "p",
+        }
+        first = installer.prepare_template(template_fixture(), credentials)
+        second = installer.prepare_template(copy.deepcopy(first), credentials)
+
+        self.assertEqual(second, first)
+        self.assertEqual([item["tag"] for item in second["outbounds"]].count("ads-proxy"), 1)
+        managed_routes = [
+            rule
+            for rule in second["routing"]["rules"]
+            if rule.get("outboundTag") in {"blocked", "ads-proxy"}
+            and any("ads_geosite" in value or "telegram_geoip" in value
+                    for value in rule.get("domain", []) + rule.get("ip", []))
+        ]
+        self.assertEqual(len(managed_routes), 4)
+
+    def test_http_proxy_uses_xray_http_server_and_authentication_schema(self):
+        result = installer.prepare_template(
+            template_fixture(),
+            {
+                "type": "http",
+                "host": "proxy.example.net",
+                "port": "8080",
+                "username": "proxy-user",
+                "password": "proxy-secret",
+            },
+        )
+
+        self.assertEqual(
+            result["outbounds"][1],
+            {
+                "protocol": "http",
+                "settings": {
+                    "servers": [
+                        {
+                            "address": "proxy.example.net",
+                            "port": 8080,
+                            "users": [{"user": "proxy-user", "pass": "proxy-secret"}],
+                        }
+                    ]
+                },
+                "tag": "ads-proxy",
+            },
         )
 
     def test_refuses_template_missing_protective_rules(self):
